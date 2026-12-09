@@ -60,3 +60,42 @@ func TestLoadAcceptsHTTPSAndLocalHTTP(t *testing.T) {
 		}
 	}
 }
+
+func loadImages(t *testing.T, images string) *Config {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "agent.toml")
+	body := "[agent]\ntoken = \"stk_test\"\nserver = \"https://stacked.rest\"\n" + images
+	if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STACKED_CONFIG", p)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestImagesConfig(t *testing.T) {
+	cases := []struct {
+		toml        string
+		wantEnabled bool
+		wantKeep    int
+	}{
+		{"", true, 1},
+		{"[images]\n", true, 1},
+		{"[images]\nkeep_previous = 3\n", true, 3},
+		{"[images]\nkeep_previous = 0\n", true, 0},
+		{"[images]\nkeep_previous = -2\n", true, 1},
+		{"[images]\nprune = false\n", false, 1},
+	}
+	for _, tc := range cases {
+		cfg := loadImages(t, tc.toml)
+		if got := cfg.Images.PruneEnabled(); got != tc.wantEnabled {
+			t.Errorf("%q: PruneEnabled = %v, want %v", tc.toml, got, tc.wantEnabled)
+		}
+		if got := cfg.Images.KeepPreviousOrDefault(); got != tc.wantKeep {
+			t.Errorf("%q: KeepPreviousOrDefault = %d, want %d", tc.toml, got, tc.wantKeep)
+		}
+	}
+}

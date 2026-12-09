@@ -86,6 +86,28 @@ The agent refuses (skips, with a log line) a wildcard row without `tlsMode: inte
 any other wildcard shape (`*.com`, `a.*.example.com`), and a wildcard on a service
 with the password gate, since the gate works per concrete hostname.
 
+## Old images
+
+Every deploy pulls or builds a new image. The agent removes the old ones so they
+don't fill the disk:
+
+- After a successful deploy, it removes old images of the service's image repository.
+  It keeps the image now running, the newest previous one (for rollback), and any image
+  a container uses, running or stopped. Images of databases, the proxy and other
+  repositories are never touched. The deploy log says how much was freed. A cleanup
+  error is logged and never fails the deploy.
+- Once a day (and a few minutes after the agent starts), it removes dangling images
+  (`<none>` tags, such as old Nixpacks builds) older than 24 hours that no container
+  uses.
+
+Both can be tuned in `agent.toml`:
+
+```toml
+[images]
+prune = true        # false turns off all image cleanup
+keep_previous = 1   # images kept per service besides the running one
+```
+
 ## Verifying releases
 
 Every release publishes five files:
