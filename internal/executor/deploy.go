@@ -44,7 +44,11 @@ func (e *Executor) Deploy(op client.Operation) (map[string]interface{}, error) {
 	// function. `rolling` hands off to deployRolling, which owns the
 	// blue/green and fast-restart paths.
 	if strategy := getStringPayload(op.Payload, "deployStrategy"); strategy == "rolling" {
-		return e.deployRolling(op, streamer)
+		result, err := e.deployRolling(op, streamer)
+		if err == nil {
+			pruneAfterDeploy(streamer, serviceID, deployImageName(serviceID, op.Payload))
+		}
+		return result, err
 	}
 
 	// Write deploy errors to the log stream so they appear in the UI
@@ -196,6 +200,12 @@ func (e *Executor) Deploy(op client.Operation) (map[string]interface{}, error) {
 
 	log.Printf("Deploy complete for %s", serviceID)
 
+	// Remove this service's old images (keeps the running one and the
+	// rollback targets; never fails the deploy). A release_command op
+	// pulls the same image but is always followed by this deploy, so
+	// cleanup runs here only.
+	pruneAfterDeploy(streamer, serviceID, imageName)
+
 	result := map[string]interface{}{
 		"probeOk":             probeRes.Ok,
 		"exposedPorts":        probeRes.ExposedPorts,
@@ -281,7 +291,7 @@ func (e *Executor) buildFromSource(op client.Operation, serviceID, dir string, c
 	streamer.AddLine("Building with Nixpacks...")
 	streamer.Flush()
 
-	imageName := "stacked-" + serviceID
+	imageName := builtImageName(serviceID)
 	log.Printf("Building image with Nixpacks for %s", serviceID)
 
 	nixpacksArgs, nixpacksEnv := nixpacksBuildArgs(repoDir, imageName, buildCommand, startCommand, creds.EnvVars)
@@ -290,6 +300,20 @@ func (e *Executor) buildFromSource(op client.Operation, serviceID, dir string, c
 	}
 
 	return imageName, nil
+}
+
+// builtImageName is the image a Nixpacks build of the service is tagged as.
+func builtImageName(serviceID string) string {
+	return "stacked-" + serviceID
+}
+
+// deployImageName is the image a deploy runs: the configured image for
+// docker-image services, the Nixpacks build otherwise.
+func deployImageName(serviceID string, payload map[string]interface{}) string {
+	if img := getStringPayload(payload, "dockerImage"); img != "" {
+		return img
+	}
+	return builtImageName(serviceID)
 }
 
 // nixpacksBuildArgs builds the `nixpacks build` argv and process env.

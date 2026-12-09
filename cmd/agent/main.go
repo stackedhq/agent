@@ -23,6 +23,8 @@ const (
 	pollInterval         = 5 * time.Second
 	heartbeatInterval    = 10 * time.Second
 	logReconcileInterval = 10 * time.Second
+	imageSweepInterval   = 24 * time.Hour
+	imageSweepFirstDelay = 5 * time.Minute
 )
 
 func main() {
@@ -53,6 +55,7 @@ func main() {
 	// Restore the machine ID learned from earlier ops so the startup
 	// Caddyfile already scopes the on-demand TLS ask URL (`?m=`).
 	executor.LoadMachineID()
+	executor.SetImageRetention(cfg.Images.PruneEnabled(), cfg.Images.KeepPreviousOrDefault())
 	exec := executor.New(c)
 	logMgr := runtimelogs.NewManager(c)
 	dbLogMgr := databaselogs.NewManager(c)
@@ -76,6 +79,7 @@ func main() {
 	go poller.Loop(c, exec, pollInterval, stop)
 	go runtimeLogReconcileLoop(logMgr, logReconcileInterval, stop)
 	go databaseLogReconcileLoop(dbLogMgr, logReconcileInterval, stop)
+	go imageSweepLoop(imageSweepFirstDelay, imageSweepInterval, stop)
 
 	log.Println("Agent running. Press Ctrl+C to stop.")
 
@@ -100,6 +104,23 @@ func main() {
 	// Give goroutines a moment to finish
 	time.Sleep(1 * time.Second)
 	log.Println("Agent stopped.")
+}
+
+// imageSweepLoop removes dangling images older than a day: once shortly
+// after startup (so a self-update or restart doesn't push it back a full
+// day), then every interval.
+func imageSweepLoop(firstDelay, interval time.Duration, stop <-chan struct{}) {
+	timer := time.NewTimer(firstDelay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			executor.SweepDanglingImages()
+			timer.Reset(interval)
+		case <-stop:
+			return
+		}
+	}
 }
 
 // databaseLogReconcileLoop is the database equivalent of

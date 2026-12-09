@@ -12,7 +12,37 @@ import (
 )
 
 type Config struct {
-	Agent AgentConfig `toml:"agent"`
+	Agent  AgentConfig  `toml:"agent"`
+	Images ImagesConfig `toml:"images"`
+}
+
+// ImagesConfig controls old image cleanup (internal/executor/image_prune.go).
+// Both keys are optional:
+//
+//	[images]
+//	prune = true        # false turns off all image cleanup
+//	keep_previous = 1   # images kept per service besides the running one
+type ImagesConfig struct {
+	Prune        *bool `toml:"prune"`
+	KeepPrevious *int  `toml:"keep_previous"`
+}
+
+// DefaultImageKeepPrevious mirrors executor.DefaultImageKeepPrevious
+// (config can't import executor).
+const DefaultImageKeepPrevious = 1
+
+// PruneEnabled reports whether image cleanup is on (default true).
+func (c ImagesConfig) PruneEnabled() bool {
+	return c.Prune == nil || *c.Prune
+}
+
+// KeepPreviousOrDefault returns keep_previous, or the default when it is
+// unset or negative.
+func (c ImagesConfig) KeepPreviousOrDefault() int {
+	if c.KeepPrevious == nil || *c.KeepPrevious < 0 {
+		return DefaultImageKeepPrevious
+	}
+	return *c.KeepPrevious
 }
 
 type AgentConfig struct {
@@ -58,6 +88,12 @@ func Load() (*Config, error) {
 	}
 	if err := client.ValidateServerURL(cfg.Agent.Server); err != nil {
 		return nil, fmt.Errorf("agent.server in %s: %w", path, err)
+	}
+
+	// A bad value here must not stop the agent (systemd would restart it
+	// in a loop); fall back to the default and say so.
+	if k := cfg.Images.KeepPrevious; k != nil && *k < 0 {
+		log.Printf("WARNING: images.keep_previous in %s is %d; using %d", path, *k, DefaultImageKeepPrevious)
 	}
 
 	return &cfg, nil
