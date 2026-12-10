@@ -2,6 +2,7 @@ package heartbeat
 
 import (
 	"bufio"
+	"errors"
 	"log"
 	"os"
 	"runtime"
@@ -127,6 +128,9 @@ func send(c *client.Client) {
 	}
 
 	if err := c.Heartbeat(req); err != nil {
+		if errors.Is(err, client.ErrAuthBackoff) {
+			return
+		}
 		log.Printf("Heartbeat failed: %v", err)
 	}
 }

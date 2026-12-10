@@ -45,6 +45,7 @@ func main() {
 
 	log.Printf("Server: %s", cfg.Agent.Server)
 
+	client.UserAgent = "stacked-agent/" + heartbeat.Version
 	c := client.New(cfg.Agent.Server, cfg.Agent.Token)
 	// Record the server origin for on-demand TLS `ask` URL rendering
 	// before any op (or the startup proxy reconcile) can regenerate
