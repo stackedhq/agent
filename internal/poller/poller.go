@@ -1,6 +1,7 @@
 package poller
 
 import (
+	"errors"
 	"log"
 	"time"
 
@@ -65,6 +66,9 @@ func Loop(c *client.Client, exec *executor.Executor, interval time.Duration, sto
 func poll(c *client.Client, exec *executor.Executor) {
 	ops, err := c.PollOperations()
 	if err != nil {
+		if errors.Is(err, client.ErrAuthBackoff) {
+			return
+		}
 		log.Printf("Poll failed: %v", err)
 		return
 	}

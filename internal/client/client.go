@@ -22,13 +22,22 @@ type Client struct {
 	// over an insecure transport. config.Load rejects such URLs at
 	// startup; this is the second line of defence.
 	serverErr error
+	// gate pauses every request while the control plane is rejecting
+	// this agent (revoked token, throttled, blocked).
+	gate *authGate
 }
+
+// UserAgent is sent on every request. cmd/agent sets it to
+// "stacked-agent/<version>" at startup; it lives here because heartbeat
+// imports client, not the other way round.
+var UserAgent = "stacked-agent/dev"
 
 func New(server, token string) *Client {
 	c := &Client{
 		server:    server,
 		token:     token,
 		serverErr: ValidateServerURL(server),
+		gate:      newAuthGate(),
 	}
 	c.httpClient = &http.Client{
 		Timeout:       30 * time.Second,
@@ -732,6 +741,7 @@ func (c *Client) doJSON(method, path string, payload interface{}) ([]byte, error
 	}
 
 	var lastErr error
+	attempts := 0
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * time.Second)
@@ -742,8 +752,8 @@ func (c *Client) doJSON(method, path string, payload interface{}) ([]byte, error
 			return body, nil
 		}
 		lastErr = err
-		var httpErr *HTTPError
-		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusTooManyRequests {
+		attempts = attempt + 1
+		if !retryable(err) {
 			break
 		}
 
@@ -753,13 +763,38 @@ func (c *Client) doJSON(method, path string, payload interface{}) ([]byte, error
 			bodyReader = bytes.NewReader(data)
 		}
 	}
-	return nil, fmt.Errorf("after 3 attempts: %w", lastErr)
+	return nil, fmt.Errorf("after %d attempt(s): %w", attempts, lastErr)
+}
+
+// retryable reports whether doJSON should try again in the same tick:
+// transport errors and 5xx responses. Any 4xx is the server's answer and
+// won't change on retry, and a request skipped by the auth gate would
+// only be skipped again.
+func retryable(err error) bool {
+	if errors.Is(err, ErrAuthBackoff) {
+		return false
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode >= 500
+	}
+	return true
 }
 
 func (c *Client) doRequest(method, path string, body io.Reader) ([]byte, error) {
 	if c.serverErr != nil {
 		return nil, c.serverErr
 	}
+	ticket, err := c.gate.check()
+	if err != nil {
+		return nil, err
+	}
+	respBody, err := c.send(method, path, body)
+	c.gate.observe(ticket, err)
+	return respBody, err
+}
+
+func (c *Client) send(method, path string, body io.Reader) ([]byte, error) {
 	req, err := http.NewRequest(method, c.server+path, body)
 	if err != nil {
 		return nil, err
@@ -767,6 +802,7 @@ func (c *Client) doRequest(method, path string, body io.Reader) ([]byte, error) 
 
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", UserAgent)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -788,6 +824,12 @@ func (c *Client) doRequest(method, path string, body io.Reader) ([]byte, error) 
 	}
 
 	if resp.StatusCode >= 400 {
+		var parsed struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		// Not every error body is JSON; Code and serverMessage stay empty then.
+		_ = json.Unmarshal(respBody, &parsed)
 		message := strings.TrimSpace(string(respBody))
 		const maxErrorBodyBytes = 2048
 		if len(message) > maxErrorBodyBytes {
@@ -803,6 +845,9 @@ func (c *Client) doRequest(method, path string, body io.Reader) ([]byte, error) 
 			StatusCode: resp.StatusCode,
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 			Message:    message,
+			Code:       parsed.Code,
+
+			serverMessage: parsed.Message,
 		}
 	}
 

@@ -190,6 +190,9 @@ func (a *Archiver) flush() {
 			a.disabled.Store(true)
 			return
 		}
+		if errors.Is(err, client.ErrAuthBackoff) {
+			return // the client logs the rejection once
+		}
 		log.Printf("archiver[%s]: request URL failed (chunk dropped: %d lines): %v", a.serviceID, lines, err)
 		return
 	}
