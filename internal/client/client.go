@@ -785,11 +785,12 @@ func (c *Client) doRequest(method, path string, body io.Reader) ([]byte, error) 
 	if c.serverErr != nil {
 		return nil, c.serverErr
 	}
-	if err := c.gate.check(); err != nil {
+	ticket, err := c.gate.check()
+	if err != nil {
 		return nil, err
 	}
 	respBody, err := c.send(method, path, body)
-	c.gate.observe(err)
+	c.gate.observe(ticket, err)
 	return respBody, err
 }
 

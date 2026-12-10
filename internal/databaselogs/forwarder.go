@@ -3,6 +3,7 @@ package databaselogs
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"log"
 	"os"
@@ -165,6 +166,11 @@ func (f *Forwarder) flush() {
 	f.mu.Unlock()
 
 	if err := f.client.SendDatabaseLogs(f.databaseID, batch); err != nil {
+		if errors.Is(err, client.ErrAuthBackoff) {
+			// The client logs the rejection once; the batch is dropped.
+			f.writeCursor()
+			return
+		}
 		log.Printf("databaselogs[%s]: send failed (%d lines dropped): %v", f.databaseID, len(batch), err)
 		if d := client.SendBackoff(err); d > 0 {
 			select {

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -299,5 +300,91 @@ func TestUnauthorizedDelayCurve(t *testing.T) {
 		if got := unauthorizedDelay(failures); got != want {
 			t.Errorf("unauthorizedDelay(%d) = %s, want %s", failures, got, want)
 		}
+	}
+}
+
+func TestGateSendsOneRecoveryCheckWhenPauseEnds(t *testing.T) {
+	f := newGateFixture(t)
+	f.respond = respondJSON(http.StatusUnauthorized, unauthorizedBody, nil)
+	_, _ = f.c.PollOperations()
+	f.advance(31 * time.Second)
+
+	// The recovery check is held at the server until every other caller
+	// has tried; they must all be skipped, not sent.
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	// Registered after the fixture, so it runs before the server closes:
+	// a failing assertion must not leave the held request hanging.
+	t.Cleanup(unblock)
+	inFlight := make(chan struct{})
+	var held atomic.Bool
+	f.respond = func(w http.ResponseWriter, r *http.Request) {
+		// Hold only the first (recovery) request; anything else that gets
+		// through is answered at once so the test fails instead of hanging.
+		if held.CompareAndSwap(false, true) {
+			close(inFlight)
+			<-release
+		}
+		respondJSON(http.StatusUnauthorized, unauthorizedBody, nil)(w, r)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.c.PollOperations()
+		done <- err
+	}()
+	<-inFlight
+
+	for i := 0; i < 5; i++ {
+		err := f.c.Heartbeat(&HeartbeatRequest{})
+		if !errors.Is(err, ErrAuthBackoff) {
+			t.Fatalf("caller %d during recovery check: err = %v, want ErrAuthBackoff", i, err)
+		}
+	}
+	unblock()
+	<-done
+	if got := f.requests.Load(); got != 2 {
+		t.Fatalf("requests = %d, want 2 (first 401 + one recovery check)", got)
+	}
+	if got := f.gateDelay(); got != 60*time.Second {
+		t.Fatalf("gate after failed recovery = %s, want 60s", got)
+	}
+}
+
+func TestGateRecoveryCheckReleasedOnNetworkError(t *testing.T) {
+	g := newAuthGate()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	g.now = func() time.Time { return now }
+	ticket, _ := g.check()
+	g.observe(ticket, &HTTPError{StatusCode: http.StatusUnauthorized})
+	now = now.Add(31 * time.Second)
+
+	probe, err := g.check()
+	if err != nil || !probe.probe {
+		t.Fatalf("first check after pause = %+v, %v; want the recovery check", probe, err)
+	}
+	g.observe(probe, errors.New("dial tcp: connection refused"))
+
+	next, err := g.check()
+	if err != nil || !next.probe {
+		t.Fatalf("after a network error the next caller should be the recovery check, got %+v, %v", next, err)
+	}
+}
+
+func TestGateIgnoresSuccessThatStartedBeforeRejection(t *testing.T) {
+	g := newAuthGate()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	g.now = func() time.Time { return now }
+
+	slow, _ := g.check() // e.g. a log upload that will finish late
+	blocked, _ := g.check()
+	g.observe(blocked, &HTTPError{StatusCode: http.StatusForbidden, Code: codeAgentBlocked})
+	g.observe(slow, nil)
+
+	if g.state != gateStateBlocked {
+		t.Fatalf("state = %q, want blocked: a stale success must not reopen the gate", g.state)
+	}
+	if _, err := g.check(); !errors.Is(err, ErrAuthBackoff) {
+		t.Fatalf("check after stale success: err = %v, want ErrAuthBackoff", err)
 	}
 }

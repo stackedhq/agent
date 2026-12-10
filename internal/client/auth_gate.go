@@ -31,37 +31,70 @@ const (
 // Client (poller, heartbeat, log forwarders). While the server answers
 // with a revoked-token 401, an auth throttle or a block, no request is
 // sent until the gate reopens.
+//
+// When a pause ends, only one request (the recovery check) goes out; the
+// others keep getting ErrAuthBackoff until it answers, so poll, heartbeat
+// and every log forwarder don't all fire at once.
 type authGate struct {
 	mu          sync.Mutex
 	until       time.Time
 	failures    int
 	state       string // "", "rejected", "throttled" or "blocked"
 	lastMessage string // last message logged, to log only on change
-	now         func() time.Time
+	// gen counts rejections, so a success from a request that started
+	// before the latest rejection can't reopen the gate.
+	gen uint64
+	// probing is true while the recovery check is in flight.
+	probing bool
+	now     func() time.Time
+}
+
+// gateTicket is what check hands a request, for observe to settle.
+type gateTicket struct {
+	gen   uint64
+	probe bool
 }
 
 func newAuthGate() *authGate {
 	return &authGate{now: time.Now}
 }
 
-// check returns an error wrapping ErrAuthBackoff while the gate is closed.
-func (g *authGate) check() error {
+// check returns an error wrapping ErrAuthBackoff while the gate is closed
+// or another request is already the recovery check.
+func (g *authGate) check() (gateTicket, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
 	if now.Before(g.until) {
-		return fmt.Errorf("%w: next attempt in %s", ErrAuthBackoff, g.until.Sub(now).Round(time.Second))
+		return gateTicket{}, fmt.Errorf("%w: next attempt in %s", ErrAuthBackoff, g.until.Sub(now).Round(time.Second))
 	}
-	return nil
+	if g.state == "" {
+		return gateTicket{gen: g.gen}, nil
+	}
+	if g.probing {
+		return gateTicket{}, fmt.Errorf("%w: recovery check in progress", ErrAuthBackoff)
+	}
+	g.probing = true
+	return gateTicket{gen: g.gen, probe: true}, nil
 }
 
 // observe records the outcome of a request that was actually sent. A nil
 // err means a 2xx response.
-func (g *authGate) observe(err error) {
+func (g *authGate) observe(ticket gateTicket, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	if ticket.probe {
+		// Any outcome ends the recovery check. On a network error or 5xx
+		// the state stays and the next request becomes the check.
+		g.probing = false
+	}
+
 	if err == nil {
+		if ticket.gen != g.gen {
+			// Started before the latest rejection; says nothing about now.
+			return
+		}
 		if g.state != "" {
 			log.Printf("Control plane accepted the agent again; resuming.")
 		}
@@ -101,6 +134,7 @@ func (g *authGate) observe(err error) {
 	}
 
 	g.until = g.now().Add(delay)
+	g.gen++
 
 	message := httpErr.serverMessage
 	if message == "" {
