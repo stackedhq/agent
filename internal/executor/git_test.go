@@ -60,12 +60,6 @@ func TestGitArgvConstruction(t *testing.T) {
 	if got, want := gitResetArgs("dev"), []string{"reset", "--hard", "refs/remotes/origin/dev", "--"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("reset args = %v", got)
 	}
-	if got, want := gitCheckoutArgs("abc1234", true), []string{"checkout", "--detach", "--end-of-options", "abc1234", "--"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("checkout args = %v", got)
-	}
-	if got, want := gitCheckoutArgs("abc1234", false), []string{"checkout", "--detach", "abc1234", "--"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("checkout args (old git) = %v", got)
-	}
 	if got := gitSetRemoteArgs("https://github.com/a/b.git"); strings.Contains(strings.Join(got, " "), "@") {
 		t.Errorf("set-url carries credentials: %v", got)
 	}
@@ -301,9 +295,60 @@ func TestGitBranchSwitchOnSingleBranchClone(t *testing.T) {
 	if got := run(repo, "rev-parse", "HEAD"); got != devSha {
 		t.Fatalf("HEAD = %s, want dev tip %s", got, devSha)
 	}
-	run(repo, gitCheckoutArgs(devSha[:7], gitSupportsEndOfOptions())...)
+	run(repo, gitCheckoutArgs(devSha[:7])...)
 	if got := run(repo, "rev-parse", "HEAD"); got != devSha {
 		t.Fatalf("detached HEAD = %s, want %s", got, devSha)
+	}
+}
+
+// TestGitCheckoutPinnedCommit runs the real checkout: the pinned commit is
+// checked out even when a branch, tag or file is named like its SHA.
+func TestGitCheckoutPinnedCommit(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	for _, shaLen := range []int{40, 12, 7} {
+		for _, clash := range []string{"none", "branch", "tag", "file"} {
+			t.Run(fmt.Sprintf("%d characters, clash: %s", shaLen, clash), func(t *testing.T) {
+				repo := t.TempDir()
+				run := func(args ...string) string {
+					t.Helper()
+					cmd := exec.Command("git", args...)
+					cmd.Dir = repo
+					cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t", "GIT_CONFIG_NOSYSTEM=1", "HOME="+repo)
+					out, err := cmd.CombinedOutput()
+					if err != nil {
+						t.Fatalf("git %v: %v\n%s", args, err, out)
+					}
+					return strings.TrimSpace(string(out))
+				}
+				run("init", "-q")
+				run("commit", "-q", "--allow-empty", "-m", "pinned")
+				pinned := run("rev-parse", "HEAD")
+				sha := pinned[:shaLen]
+				run("commit", "-q", "--allow-empty", "-m", "tip")
+				// update-ref, because `git branch` refuses a full SHA as a name.
+				switch clash {
+				case "branch":
+					run("update-ref", "refs/heads/"+sha, "HEAD")
+				case "tag":
+					run("update-ref", "refs/tags/"+sha, "HEAD")
+				case "file":
+					if err := os.WriteFile(filepath.Join(repo, sha), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				run(gitCheckoutArgs(sha)...)
+
+				if got := run("rev-parse", "HEAD"); got != pinned {
+					t.Fatalf("HEAD = %s, want %s", got, pinned)
+				}
+				if got := run("rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+					t.Fatalf("on branch %q, want a detached HEAD", got)
+				}
+			})
+		}
 	}
 }
 

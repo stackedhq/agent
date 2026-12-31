@@ -23,8 +23,8 @@ import (
 //     origin, so a redirect to another host doesn't carry it.
 //   - GIT_ALLOW_PROTOCOL=https on every git command: no ssh://, git://,
 //     ext::, or local/file clones, including via redirects or submodules.
-//   - `--` / `--end-of-options` before positional args; branch and commit
-//     are validated before use.
+//   - `--` separates revisions, URLs and paths; branch and commit are
+//     validated before use.
 
 // gitSource is a parsed clone URL with credentials split out.
 type gitSource struct {
@@ -177,31 +177,26 @@ func gitResetArgs(branch string) []string {
 	return []string{"reset", "--hard", "refs/remotes/origin/" + branch, "--"}
 }
 
-// gitCheckoutArgs detaches at sha. The trailing `--` makes git treat sha as
-// a revision even if a file has the same name; `--end-of-options` (git
-// 2.24+) is belt and braces on top of the hex validation.
-func gitCheckoutArgs(sha string, endOfOptions bool) []string {
-	args := []string{"checkout", "--detach"}
-	if endOfOptions {
-		args = append(args, "--end-of-options")
+// gitCheckoutArgs detaches at sha, which must come from normalizeCommitSha
+// (7-40 lowercase hex characters, so it can't be read as an option).
+//
+// `git checkout` prefers a branch named like the SHA, even a full one, and
+// a short SHA also loses to a tag of that name. Neither form below can be
+// taken for a ref: `<sha>^{commit}` for a full SHA, and for a short one
+// `git describe` output, of which git reads only the SHA after the `g`. The
+// trailing `--` rules out a file of the same name.
+//
+// No `--end-of-options`: with a trailing `--`, checkout rejects it on the git
+// that Ubuntu 20.04-24.04 and Debian 12 ship ("only one reference expected").
+func gitCheckoutArgs(sha string) []string {
+	rev := sha
+	if len(sha) < 40 {
+		rev = "v0-0-g" + sha
 	}
-	return append(args, sha, "--")
+	return []string{"checkout", "--detach", rev + "^{commit}", "--"}
 }
 
-var (
-	gitVersionOnce    sync.Once
-	gitHasEndOfOption bool
-	gitVersionPattern = regexp.MustCompile(`git version (\d+)\.(\d+)`)
-)
-
-// gitSupportsEndOfOptions reports whether the host git understands
-// `--end-of-options` (added in git 2.24).
-func gitSupportsEndOfOptions() bool {
-	gitVersionOnce.Do(func() {
-		gitHasEndOfOption = gitVersionAtLeastHost(2, 24)
-	})
-	return gitHasEndOfOption
-}
+var gitVersionPattern = regexp.MustCompile(`git version (\d+)\.(\d+)`)
 
 var (
 	hostGitVersionOnce sync.Once
