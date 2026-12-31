@@ -288,6 +288,12 @@ func (e *Executor) runCommandWithStreamerEnv(streamer *logs.Streamer, dir string
 // runStreamedCmd starts a prepared command with stdout+stderr merged into
 // the streamer and waits for it.
 func runStreamedCmd(streamer *logs.Streamer, cmd *exec.Cmd, name string) error {
+	return runStreamedCmdTee(streamer, cmd, name, io.Discard)
+}
+
+// runStreamedCmdTee is runStreamedCmd that also copies the raw output to
+// tee, for callers that need to read it.
+func runStreamedCmdTee(streamer *logs.Streamer, cmd *exec.Cmd, name string, tee io.Writer) error {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("stdout pipe: %w", err)
@@ -298,7 +304,7 @@ func runStreamedCmd(streamer *logs.Streamer, cmd *exec.Cmd, name string) error {
 		return fmt.Errorf("start %s: %w", name, err)
 	}
 
-	streamer.Stream(stdout)
+	streamer.Stream(io.TeeReader(stdout, tee))
 	streamer.Flush()
 
 	if err := cmd.Wait(); err != nil {

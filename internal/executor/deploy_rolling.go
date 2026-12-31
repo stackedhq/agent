@@ -122,7 +122,7 @@ func (e *Executor) deployBlueGreen(op client.Operation, streamer *logs.Streamer,
 	if creds.NetworkAliases, err = resolveNetworkAliases(creds.NetworkAliases); err != nil {
 		return nil, fail(err)
 	}
-	imageName, err := e.resolveImage(op, serviceID, dir, creds, streamer)
+	imageName, pulled, err := e.resolveImage(op, serviceID, dir, creds, streamer)
 	if err != nil {
 		return nil, fail(err)
 	}
@@ -264,6 +264,7 @@ func (e *Executor) deployBlueGreen(op client.Operation, streamer *logs.Streamer,
 	if probeRes.Error != "" {
 		result["probeError"] = probeRes.Error
 	}
+	addImageDigest(streamer, result, newContainer, getStringPayload(op.Payload, "dockerImage"), pulled)
 	return result, nil
 }
 
@@ -367,7 +368,7 @@ func (e *Executor) deployFastRestart(op client.Operation, streamer *logs.Streame
 	// outage window doesn't include a slow registry fetch. The deploy
 	// op may have been preceded by a release op that already populated
 	// the layer cache; this is then near-instant.
-	imageName, err := e.resolveImage(op, serviceID, dir, creds, streamer)
+	imageName, pulled, err := e.resolveImage(op, serviceID, dir, creds, streamer)
 	if err != nil {
 		return nil, fail(err)
 	}
@@ -459,15 +460,17 @@ func (e *Executor) deployFastRestart(op client.Operation, streamer *logs.Streame
 	if probeRes.Error != "" {
 		result["probeError"] = probeRes.Error
 	}
+	addImageDigest(streamer, result, serviceID, getStringPayload(op.Payload, "dockerImage"), pulled)
 	return result, nil
 }
 
 // resolveImage returns the image tag the rolling deploy will run. For
-// docker-image services it's the configured image (after `docker pull`).
+// docker-image services it's the configured image (after `docker pull`),
+// with the digest docker reported for the pull.
 // For git-based services it's `stacked-<serviceID>` (after a Nixpacks
 // build). The release op, if it ran, already populated either path's
 // cache, so this is near-instant on the second call.
-func (e *Executor) resolveImage(op client.Operation, serviceID, dir string, creds *client.Credentials, streamer *logs.Streamer) (string, error) {
+func (e *Executor) resolveImage(op client.Operation, serviceID, dir string, creds *client.Credentials, streamer *logs.Streamer) (imageName, pulled string, err error) {
 	dockerImage := getStringPayload(op.Payload, "dockerImage")
 	if dockerImage != "" {
 		streamer.SetProgress(20)
@@ -481,12 +484,11 @@ func (e *Executor) resolveImage(op client.Operation, serviceID, dir string, cred
 				log.Printf("ghcr login failed (non-fatal): %s", string(out))
 			}
 		}
-		if err := e.runCommandWithStreamer(streamer, dir, "docker", "pull", dockerImage); err != nil {
-			return "", fmt.Errorf("docker pull %s: %w", dockerImage, err)
-		}
-		return dockerImage, nil
+		pulled, err = e.pullImage(streamer, dir, dockerImage)
+		return dockerImage, pulled, err
 	}
-	return e.buildFromSource(op, serviceID, dir, creds, streamer)
+	imageName, err = e.buildFromSource(op, serviceID, dir, creds, streamer)
+	return imageName, "", err
 }
 
 // runRollingContainer starts a per-slot container directly via

@@ -90,6 +90,7 @@ If a release changes an embedded template and you want it to land on existing in
 ## Key Patterns
 
 - **Log streaming**: Commands run via `runCommand` or `runCommandWithStreamer`, output goes through `logs.Streamer` which batches lines and POSTs to the server every 1s or 50 lines
+- **Image pulls**: every `docker pull` goes through `pullImage` (`internal/executor/image_pull.go`), which retries transient registry failures (5 attempts, 60s of waiting) and fails at once on everything else. Deploys of a pulled image report `result.imageDigest`.
 - **Progress reporting**: `streamer.SetProgress(N)` + `streamer.AddLine("==> Phase...")` at deploy phase boundaries
 - **Self-update**: Fetches `SHA256SUMS` + `SHA256SUMS.sig` for `v<targetVersion>` from the fixed GitHub release URL, verifies the ed25519 signature against the keys in `internal/executor/release_keys.go`, checks the signed `VERSION` asset equals the target version, streams the binary to a temp file next to the agent while hashing it, then renames over → `os.Exit(0)` → systemd restarts. Refuses same-version and downgrades. There is no server-supplied download URL.
 - **All operations are sequential**: Poller claims pending ops and executes them one at a time

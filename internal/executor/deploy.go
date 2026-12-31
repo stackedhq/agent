@@ -115,7 +115,7 @@ func (e *Executor) Deploy(op client.Operation) (map[string]interface{}, error) {
 	addEnvWarnings(streamer, envWarnings)
 	addLiteralEnvWarning(streamer, env)
 
-	var imageName string
+	var imageName, pulled string
 
 	if dockerImage != "" {
 		// Docker image mode: pull the pre-built image
@@ -125,8 +125,8 @@ func (e *Executor) Deploy(op client.Operation) (map[string]interface{}, error) {
 		streamer.Flush()
 
 		log.Printf("Pulling Docker image %s for %s", imageName, serviceID)
-		if err := e.runCommandWithStreamer(streamer, dir, "docker", "pull", imageName); err != nil {
-			return nil, fail(fmt.Errorf("docker pull %s: %w", imageName, err))
+		if pulled, err = e.pullImage(streamer, dir, imageName); err != nil {
+			return nil, fail(err)
 		}
 	} else {
 		// VPS build mode: clone repo + build with Nixpacks
@@ -204,6 +204,7 @@ func (e *Executor) Deploy(op client.Operation) (map[string]interface{}, error) {
 	if probeRes.Error != "" {
 		result["probeError"] = probeRes.Error
 	}
+	addImageDigest(streamer, result, serviceID, dockerImage, pulled)
 	return result, nil
 }
 
