@@ -113,6 +113,19 @@ Good to know:
   function source code. Row-level security policies apply to the role.
 - Functions you create are open to `PUBLIC` by default. A `SECURITY DEFINER` function, or one
   in an untrusted language such as `plpython3u`, can do more than the role itself can.
+- **Anything you opened to `PUBLIC` stays readable**, even if the agent would leave it out.
+  That includes a view over a catalog with secrets, such as `pg_authid`.
+- **Changes made while a query starts can be missed.** The agent updates the grants first,
+  then runs the query in a new session. If a foreign partition is attached or a view is
+  redefined in between, that one query can still read it.
+- **The role needs `CONNECT` on the database.** If you revoked it from `PUBLIC`, queries fail
+  with `permission denied for database`. To fix it, run
+  `GRANT CONNECT ON DATABASE <database> TO stacked_readonly;`.
+- **The agent's `GRANT` and `REVOKE` statements fire your DDL event triggers.** A trigger that
+  logs DDL adds its own rows. If its function uses a table name without a schema, setup fails,
+  and so does the query. Write the schema in the name, or set `search_path` on the function.
+- **An open `ALTER TABLE` can make a query fail** if that table still needs its grant, even if
+  the query doesn't use the table. Try again when the change has finished.
 
 To remove the role and its grants, run this as the superuser. Run the first line in every
 database that was queried. The next query creates the role again.
