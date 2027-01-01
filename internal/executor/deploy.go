@@ -272,7 +272,11 @@ func (e *Executor) buildFromSource(op client.Operation, serviceID, dir string, c
 
 	// Checkout specific commit if requested
 	if commitSha != "" {
-		if err := e.runCommandWithStreamerEnv(streamer, repoDir, git.env, "git", gitCheckoutArgs(commitSha, gitSupportsEndOfOptions())...); err != nil {
+		fullSHA, err := resolveGitCommit(repoDir, git.env, commitSha)
+		if err != nil {
+			return "", err
+		}
+		if err := e.runCommandWithStreamerEnv(streamer, repoDir, git.env, "git", gitCheckoutArgs(fullSHA)...); err != nil {
 			return "", fmt.Errorf("git checkout %s: %w", commitSha, err)
 		}
 	}

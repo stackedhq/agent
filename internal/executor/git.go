@@ -23,8 +23,8 @@ import (
 //     origin, so a redirect to another host doesn't carry it.
 //   - GIT_ALLOW_PROTOCOL=https on every git command: no ssh://, git://,
 //     ext::, or local/file clones, including via redirects or submodules.
-//   - `--` / `--end-of-options` before positional args; branch and commit
-//     are validated before use.
+//   - `--` separates revisions, URLs and paths; branch and commit are
+//     validated before use.
 
 // gitSource is a parsed clone URL with credentials split out.
 type gitSource struct {
@@ -177,31 +177,62 @@ func gitResetArgs(branch string) []string {
 	return []string{"reset", "--hard", "refs/remotes/origin/" + branch, "--"}
 }
 
-// gitCheckoutArgs detaches at sha. The trailing `--` makes git treat sha as
-// a revision even if a file has the same name; `--end-of-options` (git
-// 2.24+) is belt and braces on top of the hex validation.
-func gitCheckoutArgs(sha string, endOfOptions bool) []string {
-	args := []string{"checkout", "--detach"}
-	if endOfOptions {
-		args = append(args, "--end-of-options")
+// resolveGitCommit returns the full SHA of the commit in repoDir that sha (from
+// normalizeCommitSha) is or abbreviates. Elsewhere git reads a short SHA as a
+// branch or tag name first; `rev-parse --disambiguate` only looks at object IDs.
+func resolveGitCommit(repoDir string, env []string, sha string) (string, error) {
+	objects, err := gitOutput(repoDir, env, "", "rev-parse", "--disambiguate="+sha)
+	if err != nil {
+		return "", err
 	}
-	return append(args, sha, "--")
+	// One `<full sha> <type> <size>` line per object.
+	types, err := gitOutput(repoDir, env, objects, "cat-file", "--batch-check")
+	if err != nil {
+		return "", err
+	}
+	var commits []string
+	for _, line := range strings.Split(types, "\n") {
+		if f := strings.Fields(line); len(f) == 3 && f[1] == "commit" {
+			commits = append(commits, f[0])
+		}
+	}
+	switch len(commits) {
+	case 0:
+		return "", fmt.Errorf("commit %s not found; check that it is on the deployed branch", sha)
+	case 1:
+		return commits[0], nil
+	default:
+		return "", fmt.Errorf("commit %s is ambiguous: %d commits start with it; use the full SHA", sha, len(commits))
+	}
 }
 
-var (
-	gitVersionOnce    sync.Once
-	gitHasEndOfOption bool
-	gitVersionPattern = regexp.MustCompile(`git version (\d+)\.(\d+)`)
-)
-
-// gitSupportsEndOfOptions reports whether the host git understands
-// `--end-of-options` (added in git 2.24).
-func gitSupportsEndOfOptions() bool {
-	gitVersionOnce.Do(func() {
-		gitHasEndOfOption = gitVersionAtLeastHost(2, 24)
-	})
-	return gitHasEndOfOption
+// gitOutput runs a local git command and returns its stdout.
+func gitOutput(dir string, env []string, stdin string, args ...string) (string, error) {
+	cmd := opCommand("git", args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader(stdin)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git %s: %s: %w", args[0], strings.TrimSpace(stderr.String()), err)
+	}
+	return string(out), nil
 }
+
+// gitCheckoutArgs detaches at fullSHA (40 hex characters, see
+// resolveGitCommit). `git checkout` prefers a branch of that name over the
+// commit; with `^{commit}` the name can't be a branch. The trailing `--` rules
+// out a file.
+//
+// No `--end-of-options`: with a trailing `--`, checkout rejects it on the git
+// that Ubuntu 20.04-24.04 and Debian 12 ship ("only one reference expected").
+func gitCheckoutArgs(fullSHA string) []string {
+	return []string{"checkout", "--detach", fullSHA + "^{commit}", "--"}
+}
+
+var gitVersionPattern = regexp.MustCompile(`git version (\d+)\.(\d+)`)
 
 var (
 	hostGitVersionOnce sync.Once

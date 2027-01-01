@@ -60,12 +60,6 @@ func TestGitArgvConstruction(t *testing.T) {
 	if got, want := gitResetArgs("dev"), []string{"reset", "--hard", "refs/remotes/origin/dev", "--"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("reset args = %v", got)
 	}
-	if got, want := gitCheckoutArgs("abc1234", true), []string{"checkout", "--detach", "--end-of-options", "abc1234", "--"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("checkout args = %v", got)
-	}
-	if got, want := gitCheckoutArgs("abc1234", false), []string{"checkout", "--detach", "abc1234", "--"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("checkout args (old git) = %v", got)
-	}
 	if got := gitSetRemoteArgs("https://github.com/a/b.git"); strings.Contains(strings.Join(got, " "), "@") {
 		t.Errorf("set-url carries credentials: %v", got)
 	}
@@ -301,9 +295,123 @@ func TestGitBranchSwitchOnSingleBranchClone(t *testing.T) {
 	if got := run(repo, "rev-parse", "HEAD"); got != devSha {
 		t.Fatalf("HEAD = %s, want dev tip %s", got, devSha)
 	}
-	run(repo, gitCheckoutArgs(devSha[:7], gitSupportsEndOfOptions())...)
+	full, err := resolveGitCommit(repo, nil, devSha[:7])
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(repo, gitCheckoutArgs(full)...)
 	if got := run(repo, "rev-parse", "HEAD"); got != devSha {
 		t.Fatalf("detached HEAD = %s, want %s", got, devSha)
+	}
+}
+
+// pinnedCheckoutRepo creates an empty repository and returns its path and a
+// func that runs git in it.
+func pinnedCheckoutRepo(t *testing.T) (string, func(stdin string, args ...string) string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	repo := t.TempDir()
+	run := func(stdin string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Stdin = strings.NewReader(stdin)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t", "GIT_CONFIG_NOSYSTEM=1", "HOME="+repo)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("", "init", "-q")
+	return repo, run
+}
+
+// TestGitCheckoutPinnedCommit runs the real checkout: the pinned commit is
+// checked out even when a branch, tag or file is named like its SHA, or like
+// `git describe` output for it (which git also reads as a commit).
+func TestGitCheckoutPinnedCommit(t *testing.T) {
+	for _, shaLen := range []int{40, 12, 7} {
+		for _, prefix := range []string{"", "v0-0-g"} {
+			for _, clash := range []string{"none", "branch", "tag", "file"} {
+				t.Run(fmt.Sprintf("%d characters, %s named %s<sha>", shaLen, clash, prefix), func(t *testing.T) {
+					repo, run := pinnedCheckoutRepo(t)
+					run("", "commit", "-q", "--allow-empty", "-m", "pinned")
+					pinned := run("", "rev-parse", "HEAD")
+					sha := pinned[:shaLen]
+					run("", "commit", "-q", "--allow-empty", "-m", "tip")
+					// update-ref, because `git branch` refuses a full SHA as a name.
+					switch clash {
+					case "branch":
+						run("", "update-ref", "refs/heads/"+prefix+sha, "HEAD")
+					case "tag":
+						run("", "update-ref", "refs/tags/"+prefix+sha, "HEAD")
+					case "file":
+						if err := os.WriteFile(filepath.Join(repo, prefix+sha), nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+
+					full, err := resolveGitCommit(repo, nil, sha)
+					if err != nil || full != pinned {
+						t.Fatalf("resolveGitCommit = %q, %v; want %s", full, err, pinned)
+					}
+					run("", gitCheckoutArgs(full)...)
+
+					if got := run("", "rev-parse", "HEAD"); got != pinned {
+						t.Fatalf("HEAD = %s, want %s", got, pinned)
+					}
+					if got := run("", "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+						t.Fatalf("on branch %q, want a detached HEAD", got)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestResolveGitCommitCountsOnlyCommits(t *testing.T) {
+	repo, run := pinnedCheckoutRepo(t)
+	// Numbers picked so that the objects' SHAs share their first 7 characters.
+	commit := func(n int) string {
+		return run(fmt.Sprintf("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\n%d\n", n),
+			"hash-object", "-t", "commit", "-w", "--stdin")
+	}
+	blob := func(n int) string { return run(fmt.Sprintf("%d\n", n), "hash-object", "-w", "--stdin") }
+	run("", "hash-object", "-t", "tree", "-w", "/dev/null")
+	first, second := commit(17902), commit(26499)
+	besideBlob, sameAsCommit := commit(28941), blob(6048)
+	onlyBlob := blob(1)
+	if first[:7] != second[:7] || besideBlob[:7] != sameAsCommit[:7] {
+		t.Fatalf("fixtures don't collide: %s %s, %s %s", first, second, besideBlob, sameAsCommit)
+	}
+	// A ref named like a SHA that doesn't exist is not that commit.
+	run("", "update-ref", "refs/tags/0000000", first)
+
+	for _, tc := range []struct{ name, sha, want, wantErr string }{
+		{"two commits", first[:7], "", "is ambiguous: 2 commits start with it; use the full SHA"},
+		{"two commits, full SHA", second, second, ""},
+		{"commit and blob", besideBlob[:7], besideBlob, ""},
+		{"only a blob", onlyBlob[:7], "", "not found"},
+		{"short SHA not found", "0000000", "", "commit 0000000 not found; check that it is on the deployed branch"},
+		{"full SHA not found", strings.Repeat("0", 39) + "1", "", "not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveGitCommit(repo, nil, tc.sha)
+			if got != tc.want || (err == nil) != (tc.wantErr == "") {
+				t.Fatalf("resolveGitCommit(%s) = %q, %v; want %q", tc.sha, got, err, tc.want)
+			}
+			if err != nil && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q misses %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	// git itself failing is not reported as a missing commit.
+	if _, err := resolveGitCommit(t.TempDir(), nil, "0000000"); err == nil || !strings.Contains(err.Error(), "not a git repository") {
+		t.Fatalf("outside a repository: %v", err)
 	}
 }
 
