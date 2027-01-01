@@ -96,8 +96,8 @@ func (e *Executor) ReleaseCommand(op client.Operation) error {
 			}
 		}
 
-		if err := e.runCommandWithStreamer(streamer, dir, "docker", "pull", imageName); err != nil {
-			return fail(fmt.Errorf("docker pull %s: %w", imageName, err))
+		if _, err := e.pullImage(streamer, dir, imageName); err != nil {
+			return fail(err)
 		}
 	} else {
 		// Git-based: clone + build. Reuses the same buildFromSource

@@ -104,8 +104,8 @@ func (e *Executor) Provision(op client.Operation) (map[string]interface{}, error
 	streamer.AddLine("Pulling image " + dockerImage + "...")
 	streamer.Flush()
 
-	if err := e.runCommandWithStreamer(streamer, dir, "docker", "pull", dockerImage); err != nil {
-		return nil, fail(fmt.Errorf("docker pull %s: %w", dockerImage, err))
+	if _, err := e.pullImage(streamer, dir, dockerImage); err != nil {
+		return nil, fail(err)
 	}
 
 	streamer.SetProgress(80)
