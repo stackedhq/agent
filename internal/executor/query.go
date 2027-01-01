@@ -21,9 +21,9 @@ const (
 	queryWallTimeout = 12 * time.Second
 )
 
-// QueryDatabase runs one SELECT in a read-only transaction. SQL is passed to
-// psql on stdin, never to a shell; the agent also rejects statement chaining
-// before embedding it in COPY (...).
+// QueryDatabase runs one SELECT (or WITH ... SELECT) in a read-only
+// transaction as queryRole. SQL is passed to psql on stdin, never to a shell;
+// the agent also rejects statement chaining before embedding it in COPY (...).
 func (e *Executor) QueryDatabase(op client.Operation) (map[string]interface{}, error) {
 	query, err := e.Client.GetDatabaseQuery(op.ID)
 	if err != nil {
@@ -43,9 +43,17 @@ func (e *Executor) QueryDatabase(op client.Operation) (map[string]interface{}, e
 }
 
 // runReadOnlyQuery runs an already-validated SELECT through psql in the
-// container and parses the CSV result.
+// container and parses the CSV result. user is only used to prepare
+// queryRole; when that role can't be prepared or can't log in the query
+// fails, it never runs as user.
 func runReadOnlyQuery(container, user, dbName, sql string) (map[string]interface{}, error) {
 	if err := checkReadOnlyQuery(sql); err != nil {
+		return nil, err
+	}
+	if err := checkQueryDBName(dbName); err != nil {
+		return nil, err
+	}
+	if err := ensureQueryRole(container, user, dbName); err != nil {
 		return nil, err
 	}
 	// COPY yields machine-readable CSV only; BEGIN/ROLLBACK are quiet. A
@@ -53,7 +61,7 @@ func runReadOnlyQuery(container, user, dbName, sql string) (map[string]interface
 	// if a syntactically valid SELECT is unexpectedly expensive.
 	ctx, cancel := context.WithTimeout(currentOpContext(), queryWallTimeout)
 	defer cancel()
-	cmd := opCommandContext(ctx, "docker", readOnlyQueryArgs(container, user, dbName)...)
+	cmd := opCommandContext(ctx, "docker", readOnlyQueryArgs(container, dbName)...)
 	cmd.Env = append(os.Environ(), readOnlyPGOptions)
 	script := readOnlyQueryScript(sql)
 	cmd.Stdin = strings.NewReader(script)
@@ -90,7 +98,10 @@ func runReadOnlyQuery(container, user, dbName, sql string) (map[string]interface
 		return nil, parseErr
 	}
 	if waitErr != nil {
-		return nil, fmt.Errorf("query failed: %s", strings.TrimSpace(string(stderrBytes)))
+		if isPsqlConnectionFailure(waitErr) {
+			return nil, fmt.Errorf("query role %s could not use the database: %s", queryRole, commandFailure(stderrBytes, waitErr))
+		}
+		return nil, fmt.Errorf("query failed: %s", commandFailure(stderrBytes, waitErr))
 	}
 	return result, nil
 }
@@ -103,11 +114,12 @@ const readOnlyPGOptions = "PGOPTIONS=-c default_transaction_read_only=on"
 // readOnlyQueryArgs is the `docker exec` argv for the query console.
 //   - `--no-psqlrc` (-X): a psqlrc in the container can't run meta-commands;
 //   - `ON_ERROR_STOP=1`: the first error aborts the script, so nothing after
-//     a failed statement runs.
-func readOnlyQueryArgs(container, user, dbName string) []string {
+//     a failed statement runs;
+//   - `-w`: fail instead of reading a password from stdin, which is the script.
+func readOnlyQueryArgs(container, dbName string) []string {
 	return []string{
 		"exec", "-i", "-e", "PGOPTIONS", container,
-		"psql", "--no-psqlrc", "-q", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", dbName,
+		"psql", "--no-psqlrc", "-q", "-w", "-v", "ON_ERROR_STOP=1", "-U", queryRole, "-d", dbName,
 	}
 }
 
@@ -115,16 +127,24 @@ func readOnlyQueryArgs(container, user, dbName string) []string {
 // transaction. The query sits on its own lines so a trailing `--` comment
 // can't swallow the closing `) TO STDOUT ...; ROLLBACK;`; unterminated
 // quotes/comments swallow it instead and the server rejects the statement.
+// The DO block refuses to go on if the session isn't really queryRole's.
 func readOnlyQueryScript(query string) string {
 	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
 	return "BEGIN READ ONLY;\n" +
+		"DO $stacked$ BEGIN\n" +
+		"  IF session_user <> '" + queryRole + "' OR current_user <> session_user OR pg_catalog.current_setting('is_superuser') <> 'off' THEN\n" +
+		"    RAISE EXCEPTION 'connected as % instead of " + queryRole + "', session_user;\n" +
+		"  END IF;\n" +
+		"END $stacked$;\n" +
 		"SET LOCAL statement_timeout = '10s';\n" +
 		"SET LOCAL lock_timeout = '2s';\n" +
 		"COPY (\n" + q + "\n) TO STDOUT WITH (FORMAT csv, HEADER true, NULL '\\N');\n" +
 		"ROLLBACK;\n"
 }
 
-// checkReadOnlyQuery accepts a single SELECT. The query is fed to psql on
+// checkReadOnlyQuery accepts a single statement starting with SELECT or WITH.
+// A WITH that changes data gets through here and is refused by the server
+// (read-only transaction, no write privileges). The query is fed to psql on
 // stdin, so psql's own lexer sees it: a backslash anywhere could start a
 // meta-command (`\g` executes the buffer early, `\!` runs a shell), which
 // would escape the COPY wrapper and the read-only transaction. psql only
@@ -143,7 +163,19 @@ func checkReadOnlyQuery(query string) error {
 
 func validReadOnlyQuery(query string) bool {
 	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
-	return trimmed != "" && len(trimmed) <= 16*1024 && !strings.Contains(trimmed, "\x00") && !strings.Contains(trimmed, "\\") && !strings.Contains(trimmed, ";") && strings.HasPrefix(strings.ToLower(trimmed), "select") && (len(trimmed) == 6 || isSQLWhitespace(trimmed[6]))
+	if len(trimmed) > 16*1024 || strings.ContainsAny(trimmed, "\x00\\;") {
+		return false
+	}
+	return startsWithKeyword(trimmed, "select") || startsWithKeyword(trimmed, "with")
+}
+
+// startsWithKeyword reports whether s starts with keyword (lowercase) as a
+// whole word.
+func startsWithKeyword(s, keyword string) bool {
+	if len(s) < len(keyword) || !strings.EqualFold(s[:len(keyword)], keyword) {
+		return false
+	}
+	return len(s) == len(keyword) || isSQLWhitespace(s[len(keyword)])
 }
 
 func isSQLWhitespace(char byte) bool {
