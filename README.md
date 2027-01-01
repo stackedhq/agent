@@ -58,6 +58,69 @@ Get your token from the Stacked dashboard under **Machines → Add Machine**.
 | `setup` | Verify Docker, create network, start Caddy |
 | `proxy_config` | Regenerate Caddyfile, reload Caddy |
 | `self_update` | Download a signed release from GitHub, verify it, replace, restart |
+| `db_query` | Run one read-only `SELECT` (or `WITH ... SELECT`) on a PostgreSQL database as a restricted role |
+
+## Database queries
+
+`db_query` connects to PostgreSQL (14 or newer) as its own login role,
+`stacked_readonly`, never as the database's superuser. If the role can't be set up or
+can't log in, the query fails.
+
+The agent creates the role before the first query:
+
+```sql
+CREATE ROLE stacked_readonly LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 5;
+ALTER ROLE stacked_readonly SET default_transaction_read_only = on;
+```
+
+It has no password and no memberships. `pg_read_all_data` is left out on purpose: its
+members can read password hashes (`pg_authid`) and stored connection passwords
+(`pg_user_mapping`, `pg_subscription`). If a role with this name exists but differs, the
+agent doesn't change it, and the query fails with the differences listed.
+
+Before each query, the agent adds the grants that are missing in that database:
+
+- `GRANT USAGE ON SCHEMA <schema> TO stacked_readonly`
+- `GRANT SELECT ON TABLE <table or view> TO stacked_readonly`
+- `GRANT SELECT ON SEQUENCE <sequence> TO stacked_readonly`
+
+It does this for every schema except `pg_*`, `information_schema` and `cron` (pg_cron job
+commands can contain secrets). It also leaves out:
+
+- foreign tables
+- views that read a foreign table, `cron`, or a system catalog the role can't read itself
+- partitioned tables and inheritance parents with a foreign table or a `cron` table among
+  their children, at any depth, and views that read them
+
+PostgreSQL checks only the parent's permission when a query reads a parent, so one foreign
+partition makes the **whole parent table** unreadable for queries. Its local partitions can
+still be queried by name. If a relation the role could read starts to read one of these, for
+example because a foreign partition is attached, the grant is revoked before the next query.
+Other roles and `PUBLIC` keep their permissions.
+
+Good to know:
+
+- **Your own `pg_dump` contains these `GRANT` lines.** Restoring it on a server without
+  the role restores the data but reports `role "stacked_readonly" does not exist`. Pass
+  `--no-privileges` to `pg_dump` or `pg_restore` to avoid that. Stacked's backups and
+  migrations already do.
+- **dblink can get around the restrictions.** With the `dblink` extension installed, a query
+  that already contains a valid user and password can open another connection and write
+  with that user's rights.
+- **Queries see everything in your tables**, including secrets your app stores there. They
+  can also read settings saved with `ALTER DATABASE ... SET` or `ALTER ROLE ... SET`, and
+  function source code. Row-level security policies apply to the role.
+- Functions you create are open to `PUBLIC` by default. A `SECURITY DEFINER` function, or one
+  in an untrusted language such as `plpython3u`, can do more than the role itself can.
+
+To remove the role and its grants, run this as the superuser. Run the first line in every
+database that was queried. The next query creates the role again.
+
+```sql
+DROP OWNED BY stacked_readonly;
+DROP ROLE stacked_readonly;
+```
 
 ## Domains and certificates
 

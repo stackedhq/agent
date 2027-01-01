@@ -16,6 +16,8 @@ internal/
 │   ├── deploy.go          # Deploy: git clone → nixpacks build → docker compose up
 │   ├── selfupdate.go      # Self-update: download binary → replace → os.Exit(0)
 │   ├── stop.go            # Stop/pause: docker compose stop
+│   ├── query.go           # db_query: one read-only SELECT as the restricted role
+│   ├── query_role.go      # Creates, checks and grants the stacked_readonly role
 │   ├── restart.go         # Resume/restart: compose restart, fallback up -d
 │   ├── setup.go           # Setup: verify docker, create network, start caddy
 │   └── proxy.go           # Proxy config: regenerate Caddyfile, reload caddy
@@ -96,6 +98,7 @@ If a release changes an embedded template and you want it to land on existing in
 - **All operations are sequential**: Poller claims pending ops and executes them one at a time
 - **Per-op deadlines**: `poller.opTimeout` picks a deadline by op type (deploy 45m, backup/restore/migrate 2h, most others 10m). On expiry the op is reported `failed` (`code: OP_TIMEOUT`) and every command started through `opCommand` (which `runCommand*` / `runCommandSilent*` use) is killed with its whole process group. Start new long-running commands through those helpers, not bare `exec.Command`, or they won't be stopped. Killing `docker exec` does not stop the process inside the container; one-shot job containers go through `runJobContainer`, which `docker kill`s them.
 - **Job containers** (`cron_run`, `release_command`): stamped `com.stacked.kind=job` with inherited compose/slot labels cleared, capped at the payload's `cpuLimit` / `memoryLimitMb` when > 0, else 1 CPU and 512 MB (cron) or 1 GB (release), timed out (cron: payload `timeoutSeconds` or 1h; release: 30m). See `internal/executor/jobs.go`.
+- **Queries never run as the superuser** (`db_query`): they connect as `stacked_readonly`, set up by `queryRoleSetupSQL` in `internal/executor/query_role.go`. Don't add `pg_read_all_data` (it reads `pg_authid`), don't switch roles from a superuser session (a SELECT can undo it with `set_config`), and don't fall back to the database's own user on errors. Grants are documented in README.md; keep both in step.
 - **No secrets in argv**: process args are world-readable on the host, including those of processes inside containers. DB passwords go to `docker exec` as `-e NAME` with the value in the CLI's env (`newDockerExec`), over stdin, or (mongo tools) in a 0600 `--config` file written inside the container (`writeMongoToolConfig`).
 
 ## State Files
