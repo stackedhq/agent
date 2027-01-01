@@ -86,9 +86,18 @@ Before each query, the agent adds the grants that are missing in that database:
 - `GRANT SELECT ON SEQUENCE <sequence> TO stacked_readonly`
 
 It does this for every schema except `pg_*`, `information_schema` and `cron` (pg_cron job
-commands can contain secrets). It leaves out foreign tables, and views that read a foreign
-table, `cron`, or a system catalog the role can't read itself. If a view is changed to read
-one of those, the grant is revoked. Other roles and `PUBLIC` keep their permissions.
+commands can contain secrets). It also leaves out:
+
+- foreign tables
+- views that read a foreign table, `cron`, or a system catalog the role can't read itself
+- partitioned tables and inheritance parents with a foreign table or a `cron` table among
+  their children, at any depth, and views that read them
+
+PostgreSQL checks only the parent's permission when a query reads a parent, so one foreign
+partition makes the **whole parent table** unreadable for queries. Its local partitions can
+still be queried by name. If a relation the role could read starts to read one of these, for
+example because a foreign partition is attached, the grant is revoked before the next query.
+Other roles and `PUBLIC` keep their permissions.
 
 Good to know:
 

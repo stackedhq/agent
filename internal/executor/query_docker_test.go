@@ -77,6 +77,7 @@ func TestDockerQueryRole(t *testing.T) {
 			t.Run("refusals", func(t *testing.T) { testQueryRoleRefusals(t, db) })
 			t.Run("views", func(t *testing.T) { testQueryRoleViews(t, db) })
 			t.Run("foreign tables and cron", func(t *testing.T) { testQueryRoleForeignAndCron(t, db) })
+			t.Run("inheritance", func(t *testing.T) { testQueryRoleInheritance(t, db) })
 			t.Run("existing role", func(t *testing.T) { testQueryRoleMismatch(t, db) })
 			t.Run("database ops", func(t *testing.T) { testDatabaseOpsWithQueryRole(t, db, image) })
 			t.Run("login refused", func(t *testing.T) { testQueryRoleLoginRefused(t, db) })
@@ -253,6 +254,76 @@ func testQueryRoleForeignAndCron(t *testing.T, db queryTestDB) {
 	} else {
 		db.admin("DROP EXTENSION pg_cron")
 	}
+}
+
+// PostgreSQL checks only the parent's privilege when a query reads a parent,
+// so a parent must be as unreadable as its most restricted child.
+func testQueryRoleInheritance(t *testing.T, db queryTestDB) {
+	db.t = t
+	const foreign = " SERVER files OPTIONS (program 'echo 2,secret', format 'csv')"
+	db.admin(`CREATE TABLE fp(k int, v text) PARTITION BY LIST (k);
+		CREATE TABLE fp_local PARTITION OF fp FOR VALUES IN (1); INSERT INTO fp VALUES (1, 'local');
+		CREATE FOREIGN TABLE fp_remote PARTITION OF fp FOR VALUES IN (2)` + foreign + `;
+		CREATE TABLE deep(k int, v text) PARTITION BY LIST (k);
+		CREATE TABLE deep_mid PARTITION OF deep FOR VALUES IN (2) PARTITION BY LIST (k);
+		CREATE FOREIGN TABLE deep_remote PARTITION OF deep_mid FOR VALUES IN (2)` + foreign + `;
+		CREATE TABLE inh(k int, v text);
+		CREATE FOREIGN TABLE inh_remote() INHERITS (inh)` + foreign + `;
+		CREATE SCHEMA IF NOT EXISTS cron;
+		CREATE TABLE inh_cron(k int, v text); CREATE TABLE cron.child() INHERITS (inh_cron);
+		CREATE VIEW v_fp AS SELECT * FROM fp; CREATE VIEW v_v_fp AS SELECT * FROM v_fp;
+		CREATE VIEW v_deep AS SELECT * FROM deep; CREATE VIEW v_inh AS SELECT * FROM inh;
+		CREATE MATERIALIZED VIEW mv_fp AS SELECT * FROM fp`)
+	for _, name := range []string{"fp", "fp_remote", "deep", "deep_mid", "deep_remote", "inh", "inh_remote", "inh_cron"} {
+		db.refused("SELECT * FROM "+name, "permission denied for")
+	}
+	for _, name := range []string{"v_fp", "v_v_fp", "v_deep", "v_inh", "mv_fp"} {
+		db.refused("SELECT * FROM "+name, "permission denied for")
+	}
+	if got := db.value("SELECT v FROM fp_local"); got != "local" {
+		t.Errorf("local partition = %q", got)
+	}
+
+	// A foreign child attached after the parent and its view were granted.
+	db.admin(`CREATE TABLE late(k int, v text) PARTITION BY LIST (k);
+		CREATE TABLE late_local PARTITION OF late FOR VALUES IN (1); INSERT INTO late VALUES (1, 'local');
+		CREATE VIEW v_late AS SELECT * FROM late;
+		CREATE TABLE late_inh(k int, v text); INSERT INTO late_inh VALUES (1, 'local');
+		CREATE FOREIGN TABLE late_remote(k int, v text)` + foreign + `;
+		CREATE FOREIGN TABLE late_inh_remote(k int, v text)` + foreign)
+	for _, name := range []string{"late", "v_late", "late_inh"} {
+		if got := db.value("SELECT v FROM " + name); got != "local" {
+			t.Errorf("%s before attach = %q", name, got)
+		}
+	}
+	db.admin(`ALTER TABLE late ATTACH PARTITION late_remote FOR VALUES IN (2); ALTER TABLE late_inh_remote INHERIT late_inh`)
+	db.refused("SELECT v FROM late", "permission denied for table late")
+	db.refused("SELECT v FROM v_late", "permission denied for view v_late")
+	db.refused("SELECT v FROM late_inh", "permission denied for table late_inh")
+	if got := db.value("SELECT v FROM late_local"); got != "local" {
+		t.Errorf("local partition after attach = %q", got)
+	}
+	// Readable again once the foreign child is gone.
+	db.admin("ALTER TABLE late DETACH PARTITION late_remote")
+	if got := db.value("SELECT v FROM v_late"); got != "local" {
+		t.Errorf("v_late after detach = %q", got)
+	}
+
+	// Another session's temporary child is never read through its parent, so
+	// it doesn't hide the parent.
+	db.admin("CREATE TABLE tmp_parent(v text); INSERT INTO tmp_parent VALUES ('local')")
+	dockerOut(t, "", nil, "exec", "-d", db.container, "psql", "-U", "app", "-d", "stk_db",
+		"-c", "CREATE TEMP TABLE tmp_child() INHERITS (tmp_parent)", "-c", "INSERT INTO tmp_child VALUES ('temp')", "-c", "SELECT pg_sleep(60) AS temp_child")
+	for i := 0; db.admin("SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(60) AS temp_child'") == "0"; i++ {
+		if i == 50 {
+			t.Fatal("no session with a temporary child")
+		}
+	}
+	if got := db.value("SELECT v FROM tmp_parent"); got != "local" {
+		t.Errorf("parent of a temporary child = %q", got)
+	}
+	db.admin("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(60) AS temp_child'")
+	db.admin("DROP SCHEMA cron CASCADE")
 }
 
 func testQueryRoleMismatch(t *testing.T, db queryTestDB) {

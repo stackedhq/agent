@@ -86,12 +86,17 @@ func checkQueryDBName(dbName string) error {
 //   - The advisory lock serialises first queries on one database. Roles are
 //     shared by the whole cluster and advisory locks are not, so CREATE ROLE
 //     also tolerates losing the race to a query on another database.
-//   - Views run with their owner's rights, so a superuser's view over
-//     pg_authid would expose it. `hidden` is every relation the role must not
-//     read plus the views built on them, however deeply. References come
-//     from the stored rule (`:relid N`): pg_depend has no rows for pinned
-//     catalogs such as pg_authid. A view granted earlier and since redefined
-//     loses the grant.
+//   - Two kinds of relation read others without the role needing a privilege
+//     on them. Views run with their owner's rights, so a superuser's view
+//     over pg_authid would expose it. Partitioned tables and inheritance
+//     parents read their children, and only the parent's privilege is
+//     checked. So `hidden` is every relation the role must not read plus
+//     everything that reads one, through any mix of views and inheritance.
+//     A relation granted earlier that has since become hidden loses the grant.
+//   - View references come from the stored rule (`:relid N`): pg_depend has no
+//     rows for pinned catalogs such as pg_authid.
+//   - Temporary tables are not hidden: a query never reads another session's
+//     temporary children, so they must not make the parent unreadable.
 //   - Foreign tables are left out because reading one uses stored remote
 //     credentials or server files, and `cron` because job commands can hold
 //     secrets.
@@ -160,21 +165,23 @@ BEGIN
   END IF;
 
   WITH RECURSIVE relation AS (
-    SELECT c.oid, c.relkind, n.nspname,
+    SELECT c.oid, c.relkind, c.relpersistence, n.nspname,
            n.nspname ~ '^pg_' OR n.nspname = 'information_schema' AS is_system
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
-  ), view_ref AS (
-    SELECT DISTINCT r.ev_class AS view_oid, m[1]::oid AS ref_oid
+  ), reads AS (
+    SELECT r.ev_class AS reader, m[1]::oid AS source
     FROM pg_rewrite r
     JOIN relation v ON v.oid = r.ev_class AND v.relkind IN ('v', 'm') AND NOT v.is_system
     CROSS JOIN LATERAL regexp_matches(r.ev_action::text, ':relid ([0-9]+)', 'g') m
+    UNION
+    SELECT inhparent, inhrelid FROM pg_inherits
   ), hidden_relation AS (
     SELECT oid FROM relation
     WHERE relkind = 'f' OR nspname = 'cron'
-       OR (is_system AND has_table_privilege(role_oid, oid, 'SELECT') IS NOT TRUE)
+       OR (is_system AND relpersistence <> 't' AND has_table_privilege(role_oid, oid, 'SELECT') IS NOT TRUE)
     UNION
-    SELECT r.view_oid FROM view_ref r JOIN hidden_relation h ON h.oid = r.ref_oid
+    SELECT r.reader FROM reads r JOIN hidden_relation h ON h.oid = r.source
   )
   SELECT coalesce(array_agg(h.oid), '{}') INTO hidden
   FROM hidden_relation h JOIN relation r ON r.oid = h.oid WHERE NOT r.is_system;
